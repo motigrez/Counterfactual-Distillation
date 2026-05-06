@@ -18,6 +18,7 @@ The function implemented in this file should be used by trainer with different d
 implement PPO
 """
 
+import math
 from collections import defaultdict
 
 import numpy as np
@@ -233,6 +234,121 @@ def compute_grpo_passk_outcome_advantage(
             advantages[i_max] = advantage
 
     advantages = advantages.unsqueeze(-1) * response_mask
+    return advantages, advantages
+
+
+def compute_passk_analytic_outcome_advantage(
+    token_level_rewards: torch.Tensor,
+    response_mask: torch.Tensor,
+    index: np.ndarray,
+    traj_index: np.ndarray,
+    k: int,
+    outcome_labels,
+    epsilon: float = 1e-12,
+):
+    """Compute the analytical Pass@k response advantage from Chen et al. (2025).
+
+    This implementation follows the paper's closed-form response-level advantage
+    derivation for binary verifier outcomes. It operates on unique trajectories
+    per prompt and then broadcasts each trajectory-level advantage to all
+    associated response rows in the batch.
+
+    Args:
+        token_level_rewards: `(torch.Tensor)`
+            Unused beyond dtype/device alignment; kept for signature consistency.
+        response_mask: `(torch.Tensor)`
+            shape is (bs, response_length)
+        index: `(np.ndarray)`
+            Prompt/group id for each sample.
+        traj_index: `(np.ndarray)`
+            Trajectory id for each sample.
+        k: `(int)`
+            The Pass@k group size.
+        outcome_labels:
+            Binary outcome labels (0/1 or False/True) for each sample.
+
+    Returns:
+        advantages: `(torch.Tensor)`
+            shape is (bs, response_length)
+        returns: `(torch.Tensor)`
+            shape is (bs, response_length)
+    """
+    if k is None or k <= 1:
+        raise ValueError(f"Pass@k analytical advantage requires k > 1. Got {k}.")
+
+    device = response_mask.device
+    dtype = token_level_rewards.dtype
+    if isinstance(outcome_labels, np.ndarray):
+        if outcome_labels.dtype == object:
+            outcome_labels = np.asarray(
+                [x.item() if hasattr(x, "item") else x for x in outcome_labels.tolist()],
+                dtype=np.float32,
+            )
+        else:
+            outcome_labels = outcome_labels.astype(np.float32, copy=False)
+    elif isinstance(outcome_labels, (list, tuple)):
+        outcome_labels = np.asarray(
+            [x.item() if hasattr(x, "item") else x for x in outcome_labels],
+            dtype=np.float32,
+        )
+    outcome_labels = torch.as_tensor(outcome_labels, device=device, dtype=torch.float32).reshape(-1)
+
+    if outcome_labels.numel() != response_mask.shape[0]:
+        raise ValueError(
+            f"outcome_labels must have batch size {response_mask.shape[0]}. "
+            f"Got {outcome_labels.numel()}."
+        )
+
+    # The paper assumes binary verifier outcomes with r_neg=0 and r_pos=1.
+    outcome_labels = (outcome_labels > 0.5).to(dtype=torch.float32)
+
+    traj_groups = defaultdict(dict)
+    for i in range(response_mask.shape[0]):
+        prompt_id = index[i]
+        trajectory_id = traj_index[i]
+        prompt_trajs = traj_groups[prompt_id]
+        label = float(outcome_labels[i].item())
+
+        if trajectory_id not in prompt_trajs:
+            prompt_trajs[trajectory_id] = {"label": label, "indices": [i]}
+        else:
+            prompt_trajs[trajectory_id]["label"] = max(prompt_trajs[trajectory_id]["label"], label)
+            prompt_trajs[trajectory_id]["indices"].append(i)
+
+    seq_advantages = torch.zeros(response_mask.shape[0], device=device, dtype=dtype)
+
+    for prompt_id, prompt_trajs in traj_groups.items():
+        n_rollouts = len(prompt_trajs)
+        if n_rollouts < k:
+            raise ValueError(
+                f"Pass@k analytical advantage requires at least k rollouts per prompt. "
+                f"Got n={n_rollouts}, k={k} for prompt {prompt_id}."
+            )
+
+        n_pos = sum(int(traj_info["label"] > 0.5) for traj_info in prompt_trajs.values())
+        n_neg = n_rollouts - n_pos
+
+        num_total_groups = math.comb(n_rollouts, k)
+        num_negative_groups = math.comb(n_neg, k) if n_neg >= k else 0
+
+        mu_group = 1.0 - (num_negative_groups / num_total_groups)
+        sigma_group = math.sqrt(max(mu_group * (1.0 - mu_group), 0.0))
+
+        if sigma_group <= epsilon:
+            advantage_pos = 0.0
+            advantage_neg = 0.0
+        else:
+            advantage_pos = (1.0 - mu_group) / sigma_group
+            negative_group_ratio = 0.0
+            if n_neg >= k:
+                negative_group_ratio = math.comb(n_neg - 1, k - 1) / math.comb(n_rollouts - 1, k - 1)
+            advantage_neg = (1.0 - mu_group - negative_group_ratio) / sigma_group
+
+        for traj_info in prompt_trajs.values():
+            traj_advantage = advantage_pos if traj_info["label"] > 0.5 else advantage_neg
+            seq_advantages[traj_info["indices"]] = traj_advantage
+
+    advantages = seq_advantages.unsqueeze(-1) * response_mask
     return advantages, advantages
 
 

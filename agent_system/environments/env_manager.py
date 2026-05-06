@@ -242,6 +242,125 @@ class AlfWorldEnvironmentManager(EnvironmentManagerBase):
                 break
 
 
+class ScienceWorldEnvironmentManager(EnvironmentManagerBase):
+    def __init__(self, envs, projection_f, config):
+        self.memory = SimpleMemory(seed=config.env.seed)
+        super().__init__(envs, projection_f, config)
+
+    def _get_memory_config(self):
+        return self.config.env.get("memory", {})
+
+    def _get_history_intro(self, valid_len: int) -> str:
+        strategy = self._get_memory_config().get("strategy", "recent")
+        if strategy == "long_tail":
+            return (
+                f"Below are {valid_len} previously retained observation(s) and the corresponding action(s), "
+                "sampled from your full trajectory with denser emphasis on more recent steps"
+            )
+        return f"Below are the most recent {valid_len} observation(s) and the corresponding action(s) you took"
+
+    def reset(self, kwargs):
+        text_obs, infos = self.envs.reset(kwargs=kwargs)
+
+        self.memory.reset(batch_size=len(text_obs))
+        self.tasks = [info["task_description"] for info in infos]
+        self.pre_text_obs = text_obs
+
+        full_text_obs = self.build_text_obs(text_obs, infos, init=True)
+        return {"text": full_text_obs, "image": None, "anchor": text_obs.copy()}, infos
+
+    def step(self, text_actions: List[str]):
+        actions, valids = self.projection_f(text_actions)
+        text_obs, rewards, dones, infos = self.envs.step(actions)
+
+        self.memory.store({"text_obs": self.pre_text_obs, "action": actions})
+        self.pre_text_obs = text_obs
+
+        full_text_obs = self.build_text_obs(text_obs, infos)
+        for i, info in enumerate(infos):
+            info["is_action_valid"] = to_numpy(valids[i])
+            info["executed_action"] = actions[i]
+
+        next_observations = {"text": full_text_obs, "image": None, "anchor": text_obs.copy()}
+        rewards = to_numpy(rewards)
+        dones = to_numpy(dones)
+
+        return next_observations, rewards, dones, infos
+
+    def _format_prompt_list(self, values: List[str]) -> str:
+        if not values:
+            return "  - (none)"
+        return "\n".join(f"  - {value}" for value in values)
+
+    def build_text_obs(self, text_obs: List[str], infos: List[Dict[str, Any]], init: bool = False) -> List[str]:
+        postprocess_text_obs = []
+        memory_cfg = self._get_memory_config()
+        if not init and self.config.env.history_length > 0:
+            memory_contexts, valid_lens = self.memory.fetch(
+                self.config.env.history_length,
+                obs_key="text_obs",
+                action_key="action",
+                strategy=memory_cfg.get("strategy", "recent"),
+                observation_max_chars=memory_cfg.get("observation_max_chars", 100),
+                recency_power=memory_cfg.get("recency_power", 1.5),
+                always_include_last=memory_cfg.get("always_include_last", True),
+            )
+
+        for i in range(len(text_obs)):
+            action_template = self._format_prompt_list(infos[i].get("action_templates", []))
+            available_objects = self._format_prompt_list(infos[i].get("possible_objects", []))
+
+            if init or self.config.env.history_length <= 0:
+                obs = SCIENCEWORLD_TEMPLATE_NO_HIS.format(
+                    task_description=self.tasks[i],
+                    current_observation=text_obs[i],
+                    action_template=action_template,
+                    available_objects=available_objects,
+                )
+            else:
+                obs = SCIENCEWORLD_TEMPLATE.format(
+                    task_description=self.tasks[i],
+                    step_count=len(self.memory[i]),
+                    history_length=valid_lens[i],
+                    history_intro=self._get_history_intro(valid_lens[i]),
+                    action_history=memory_contexts[i],
+                    current_step=len(self.memory[i]) + 1,
+                    current_observation=text_obs[i],
+                    action_template=action_template,
+                    available_objects=available_objects,
+                )
+                if len(obs) > 13000:
+                    print(f"Warning len(obs)={len(obs)} is too long for ScienceWorld, dropping history")
+                    obs = SCIENCEWORLD_TEMPLATE_NO_HIS.format(
+                        task_description=self.tasks[i],
+                        current_observation=text_obs[i],
+                        action_template=action_template,
+                        available_objects=available_objects,
+                    )
+
+            postprocess_text_obs.append(obs)
+        return postprocess_text_obs
+
+    def _process_batch(self, batch_idx, total_batch_list, total_infos, success):
+        for i in reversed(range(len(total_batch_list[batch_idx]))):
+            batch_item = total_batch_list[batch_idx][i]
+            if batch_item["active_masks"]:
+                info = total_infos[batch_idx][i]
+                won_value = float(info["won"])
+                score_value = float(info.get("score", 0.0))
+                success["success_rate"].append(won_value)
+                success["scienceworld_score (not success_rate)"].append(score_value)
+
+                task_id = info.get("task_id")
+                if task_id:
+                    success[f"{task_id}_success_rate"].append(won_value)
+
+                data_source = info.get("data_source")
+                if data_source:
+                    success[f"{data_source}_success_rate"].append(won_value)
+                return
+
+
 class SokobanEnvironmentManager(EnvironmentManagerBase):
     ACTION_LOOKUP = {
         0: "Still",
@@ -645,6 +764,42 @@ def make_envs(config):
         projection_f = partial(alfworld_projection)
         envs = AlfWorldEnvironmentManager(_envs, projection_f, config)
         val_envs = AlfWorldEnvironmentManager(_val_envs, projection_f, config)
+        return envs, val_envs
+    elif "scienceworld" in config.env.env_name.lower():
+        from agent_system.environments.env_package.scienceworld import (
+            build_scienceworld_envs,
+            scienceworld_projection,
+        )
+
+        env_kwargs = {
+            "source_path": config.env.scienceworld.source_path,
+            "jar_path": config.env.scienceworld.jar_path,
+            "dataset_path": config.env.scienceworld.dataset_path,
+            "simplification_str": config.env.scienceworld.simplification_str,
+            "train_split": config.env.scienceworld.train_split,
+            "val_split": config.env.scienceworld.val_split,
+            "max_steps": config.env.max_steps,
+        }
+        _envs = build_scienceworld_envs(
+            seed=config.env.seed,
+            env_num=config.data.train_batch_size,
+            group_n=group_n,
+            is_train=True,
+            env_kwargs=env_kwargs,
+            resources_per_worker=resources_per_worker,
+        )
+        _val_envs = build_scienceworld_envs(
+            seed=config.env.seed + 1000,
+            env_num=config.data.val_batch_size,
+            group_n=1,
+            is_train=False,
+            env_kwargs=env_kwargs,
+            resources_per_worker=resources_per_worker,
+        )
+
+        projection_f = partial(scienceworld_projection)
+        envs = ScienceWorldEnvironmentManager(_envs, projection_f, config)
+        val_envs = ScienceWorldEnvironmentManager(_val_envs, projection_f, config)
         return envs, val_envs
     elif "sokoban" in config.env.env_name.lower():
         from agent_system.environments.env_package.sokoban import build_sokoban_envs, sokoban_projection

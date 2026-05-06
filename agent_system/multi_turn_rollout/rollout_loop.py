@@ -23,7 +23,7 @@ from transformers import PreTrainedTokenizer
 import uuid
 from agent_system.multi_turn_rollout.utils import process_image, to_list_of_dict, torch_to_numpy, filter_group_data
 from agent_system.environments import EnvironmentManagerBase
-from typing import List, Dict
+from typing import Any, Dict, List
 from verl.protocol import pad_dataproto_to_divisor, unpad_dataproto
 
 class TrajectoryCollector:
@@ -39,6 +39,7 @@ class TrajectoryCollector:
         self.config = config
         self.tokenizer = tokenizer
         self.processor = processor
+        self._debug_rollout_counters = {"train": 0, "val": 0}
 
     def preprocess_single_sample(
         self,
@@ -177,6 +178,7 @@ class TrajectoryCollector:
             'attention_mask': attention_mask[0],
             'position_ids': position_ids[0],
             'raw_prompt_ids': raw_prompt_ids,
+            'rendered_prompt': prompt_with_chat_template,
             'anchor_obs': _obs_anchor,
             'index': item,
             'data_source': data_source
@@ -229,6 +231,111 @@ class TrajectoryCollector:
 
         return new_batch
 
+    def _get_debug_cfg(self):
+        return self.config.env.get("debug", None)
+
+    def _should_log_rollout_debug(self, stage: str) -> tuple[bool, int]:
+        debug_cfg = self._get_debug_cfg()
+        if debug_cfg is None or not debug_cfg.get("enable", False):
+            return False, -1
+
+        every_n_rollouts = int(debug_cfg.get("log_every_n_rollouts", 0))
+        if every_n_rollouts <= 0:
+            return False, -1
+
+        self._debug_rollout_counters[stage] = self._debug_rollout_counters.get(stage, 0) + 1
+        rollout_idx = self._debug_rollout_counters[stage]
+        return rollout_idx % every_n_rollouts == 0, rollout_idx
+
+    def _render_prompt_for_debug(self, batch_input: DataProto, sample_idx: int) -> str:
+        rendered_prompts = batch_input.non_tensor_batch.get("rendered_prompt")
+        if rendered_prompts is not None:
+            return str(rendered_prompts[sample_idx])
+
+        input_ids = batch_input.batch["input_ids"][sample_idx]
+        attention_mask = batch_input.batch["attention_mask"][sample_idx].bool()
+        prompt_ids = input_ids[attention_mask]
+        return self.tokenizer.decode(prompt_ids, skip_special_tokens=False)
+
+    def _log_rollout_debug_step(
+        self,
+        stage: str,
+        rollout_idx: int,
+        step_idx: int,
+        batch_input: DataProto,
+        text_actions: List[str],
+        rewards: np.ndarray,
+        dones: np.ndarray,
+        infos: List[Dict[str, Any]],
+        active_masks: np.ndarray,
+    ) -> None:
+        debug_cfg = self._get_debug_cfg()
+        if debug_cfg is None:
+            return
+
+        num_examples = max(1, int(debug_cfg.get("num_examples", 1)))
+        sample_indices = np.flatnonzero(active_masks)[:num_examples]
+        if len(sample_indices) == 0:
+            return
+
+        print("=" * 120)
+        print(f"[RolloutDebug][{self.config.env.env_name}][{stage}] rollout={rollout_idx} step={step_idx + 1}")
+        for sample_idx in sample_indices:
+            info = infos[sample_idx]
+            prompt_text = self._render_prompt_for_debug(batch_input=batch_input, sample_idx=sample_idx)
+            print("-" * 120)
+            print(
+                f"[Sample {sample_idx}] task_id={info.get('task_id', '?')} "
+                f"task_name={info.get('task_name', '?')} variation={info.get('variation', '?')} "
+                f"split={info.get('split', '?')}"
+            )
+            print("[Prompt]")
+            print(prompt_text)
+            print("[Model Output]")
+            print(text_actions[sample_idx])
+            print("[Env Status]")
+            print(
+                f"executed_action={info.get('executed_action', '<unknown>')} "
+                f"reward={float(rewards[sample_idx]):.3f} "
+                f"done={bool(dones[sample_idx])} "
+                f"score={info.get('score', 'n/a')} "
+                f"won={info.get('won', 'n/a')} "
+                f"failed={info.get('failed', 'n/a')} "
+                f"is_action_valid={info.get('is_action_valid', 'n/a')}"
+            )
+        print("=" * 120)
+
+    def _log_rollout_debug_summary(
+        self,
+        stage: str,
+        rollout_idx: int,
+        total_infos: List[List[Dict[str, Any]]],
+        episode_rewards: np.ndarray,
+        episode_lengths: np.ndarray,
+        success: Dict[str, np.ndarray],
+    ) -> None:
+        debug_cfg = self._get_debug_cfg()
+        if debug_cfg is None:
+            return
+
+        num_examples = max(1, int(debug_cfg.get("num_examples", 1)))
+        print("=" * 120)
+        print(f"[RolloutDebug][{self.config.env.env_name}][{stage}] rollout={rollout_idx} summary")
+        for sample_idx in range(min(num_examples, len(total_infos))):
+            final_info = total_infos[sample_idx][-1] if total_infos[sample_idx] else {}
+            success_value = success.get("success_rate", np.zeros(len(total_infos), dtype=np.float32))[sample_idx]
+            print(
+                f"[Trajectory {sample_idx}] task_id={final_info.get('task_id', '?')} "
+                f"task_name={final_info.get('task_name', '?')} variation={final_info.get('variation', '?')} "
+                f"split={final_info.get('split', '?')} "
+                f"episode_reward={float(episode_rewards[sample_idx]):.3f} "
+                f"episode_length={int(episode_lengths[sample_idx])} "
+                f"final_score={final_info.get('score', 'n/a')} "
+                f"won={final_info.get('won', 'n/a')} "
+                f"success={float(success_value):.3f}"
+            )
+        print("=" * 120)
+
 
     def gather_rollout_data(
             self,
@@ -260,6 +367,10 @@ class TrajectoryCollector:
         
         effective_batch = []
         for bs in range(batch_size):
+            if "success_rate" in success and len(success["success_rate"]) == batch_size:
+                episode_won = float(success["success_rate"][bs])
+            else:
+                episode_won = float(episode_rewards[bs] > 0)
             # sum the rewards for each data in total_batch_list[bs]
             for data in total_batch_list[bs]:
                 assert traj_uid[bs] == data['traj_uid'], "data is not from the same trajectory"
@@ -268,6 +379,8 @@ class TrajectoryCollector:
                     data['episode_rewards'] = episode_rewards[bs]
                     # episode_lengths
                     data['episode_lengths'] = episode_lengths[bs]
+                    # episode_won keeps the binary verifier-style outcome needed by Pass@k optimization.
+                    data['episode_won'] = episode_won
                     # tool_callings
                     data['tool_callings'] = tool_callings[bs]
                     # success_rate
@@ -287,6 +400,7 @@ class TrajectoryCollector:
             gen_batch: DataProto, 
             actor_rollout_wg, 
             envs: EnvironmentManagerBase,
+            stage: str = "train",
             ) -> DataProto:
         """
         Collects trajectories through parallel agent-environment agent_loop.
@@ -304,6 +418,7 @@ class TrajectoryCollector:
         """
 
         batch_size = len(gen_batch.batch)
+        should_log_debug, debug_rollout_idx = self._should_log_rollout_debug(stage)
 
         # Initial observations from the environment
         obs, infos = envs.reset(kwargs=gen_batch.non_tensor_batch.pop('env_kwargs', None))
@@ -335,7 +450,7 @@ class TrajectoryCollector:
             batch = self.preprocess_batch(gen_batch=gen_batch, obs=obs)
 
             batch_keys_to_pop = ["input_ids", "attention_mask", "position_ids"]
-            non_tensor_batch_keys_to_pop = ["raw_prompt_ids"]
+            non_tensor_batch_keys_to_pop = ["raw_prompt_ids", "rendered_prompt"]
             if "multi_modal_data" in batch.non_tensor_batch:
                 non_tensor_batch_keys_to_pop.append("multi_modal_data")
             if "raw_prompt" in batch.non_tensor_batch:
@@ -363,6 +478,19 @@ class TrajectoryCollector:
             text_actions = self.tokenizer.batch_decode(batch.batch['responses'], skip_special_tokens=True)
             
             next_obs, rewards, dones, infos = envs.step(text_actions)
+
+            if should_log_debug and _step == 0:
+                self._log_rollout_debug_step(
+                    stage=stage,
+                    rollout_idx=debug_rollout_idx,
+                    step_idx=_step,
+                    batch_input=batch_input,
+                    text_actions=text_actions,
+                    rewards=rewards,
+                    dones=dones,
+                    infos=infos,
+                    active_masks=active_masks,
+                )
 
             
             if len(rewards.shape) == 2:
@@ -410,6 +538,16 @@ class TrajectoryCollector:
                     episode_rewards=episode_rewards, 
                     episode_lengths=episode_lengths,
                     )
+
+        if should_log_debug:
+            self._log_rollout_debug_summary(
+                stage=stage,
+                rollout_idx=debug_rollout_idx,
+                total_infos=total_infos,
+                episode_rewards=episode_rewards,
+                episode_lengths=episode_lengths,
+                success=success,
+            )
         
         return total_batch_list, episode_rewards, episode_lengths, success, traj_uid, tool_callings
     
@@ -418,6 +556,7 @@ class TrajectoryCollector:
             gen_batch: DataProto, 
             actor_rollout_wg, 
             envs: EnvironmentManagerBase,
+            stage: str = "train",
             ) -> DataProto:
         """
         Conduct dynamic rollouts until a target batch size is met. 
@@ -455,6 +594,7 @@ class TrajectoryCollector:
                 gen_batch=gen_batch,
                 actor_rollout_wg=actor_rollout_wg,
                 envs=envs,
+                stage=stage,
             )
             batch_list, episode_rewards, episode_lengths, success, traj_uid, tool_callings = filter_group_data(batch_list=batch_list, 
                                                                                                 episode_rewards=episode_rewards, 
@@ -511,6 +651,7 @@ class TrajectoryCollector:
                 gen_batch=gen_batch,
                 actor_rollout_wg=actor_rollout_wg,
                 envs=envs,
+                stage="train" if is_train else "val",
             )
         else:
             # Vanilla Sampling   
@@ -519,6 +660,7 @@ class TrajectoryCollector:
                 gen_batch=gen_batch,
                 actor_rollout_wg=actor_rollout_wg,
                 envs=envs,
+                stage="train" if is_train else "val",
             )
         assert len(total_batch_list) == len(total_episode_rewards)
         assert len(total_batch_list) == len(total_episode_lengths)

@@ -93,6 +93,7 @@ class AdvantageEstimator(str, Enum):
     REMAX = "remax"
     RLOO = "rloo"
     GRPO_PASSK = "grpo_passk"
+    PASSK_ANALYTIC = "passk_analytic"
     GiGPO = 'gigpo'
 
 
@@ -241,7 +242,7 @@ def compute_response_mask(data: DataProto):
     return attention_mask[:, -response_length:]
 
 
-def compute_advantage(data: DataProto, adv_estimator, gamma=1.0, lam=1.0, num_repeat=1, multi_turn=False, norm_adv_by_std_in_grpo=True, step_advantage_w=1.0, gigpo_mode="mean_std_norm", gigpo_enable_similarity=False, gigpo_similarity_thresh=0.95, **kwargs):
+def compute_advantage(data: DataProto, adv_estimator, gamma=1.0, lam=1.0, num_repeat=1, multi_turn=False, norm_adv_by_std_in_grpo=True, passk_k=None, step_advantage_w=1.0, gigpo_mode="mean_std_norm", gigpo_enable_similarity=False, gigpo_similarity_thresh=0.95, **kwargs):
     """Compute advantage estimates for policy optimization.
 
     This function computes advantage estimates using various estimators like GAE, GRPO, REINFORCE++, etc.
@@ -304,6 +305,27 @@ def compute_advantage(data: DataProto, adv_estimator, gamma=1.0, lam=1.0, num_re
             index=data.non_tensor_batch["uid"],
             traj_index=data.non_tensor_batch['traj_uid'],
             norm_adv_by_std_in_grpo=norm_adv_by_std_in_grpo,
+        )
+        data.batch["advantages"] = advantages
+        data.batch["returns"] = returns
+    elif adv_estimator == AdvantageEstimator.PASSK_ANALYTIC:
+        passk_calculation_mask = data.batch["response_mask"]
+        if multi_turn:
+            response_length = passk_calculation_mask.size(1)
+            passk_calculation_mask = data.batch["loss_mask"][:, -response_length:]
+
+        outcome_labels = data.non_tensor_batch.get("episode_won")
+        if outcome_labels is None:
+            outcome_source = data.batch.get("token_level_scores", data.batch["token_level_rewards"])
+            outcome_labels = (outcome_source.sum(dim=-1) > 0).to(dtype=torch.float32)
+
+        advantages, returns = core_algos.compute_passk_analytic_outcome_advantage(
+            token_level_rewards=data.batch["token_level_rewards"],
+            response_mask=passk_calculation_mask,
+            index=data.non_tensor_batch["uid"],
+            traj_index=data.non_tensor_batch["traj_uid"],
+            k=passk_k,
+            outcome_labels=outcome_labels,
         )
         data.batch["advantages"] = advantages
         data.batch["returns"] = returns
@@ -447,6 +469,7 @@ class RayPPOTrainer:
         elif self.config.algorithm.adv_estimator in [
             AdvantageEstimator.GRPO,
             AdvantageEstimator.GRPO_PASSK,
+            AdvantageEstimator.PASSK_ANALYTIC,
             AdvantageEstimator.REINFORCE_PLUS_PLUS,
             AdvantageEstimator.REMAX,
             AdvantageEstimator.RLOO,
@@ -570,6 +593,15 @@ class RayPPOTrainer:
         if config.actor_rollout_ref.rollout.multi_turn.enable:
             assert config.actor_rollout_ref.rollout.multi_turn.tool_config_path is not None, "tool_config_path must be set when enabling multi_turn with tool, due to no role-playing support"
             assert config.algorithm.adv_estimator in [AdvantageEstimator.GRPO], "only GRPO is tested for multi-turn with tool"
+
+        if config.algorithm.adv_estimator == AdvantageEstimator.PASSK_ANALYTIC:
+            passk_cfg = config.algorithm.get("passk", {})
+            passk_k = passk_cfg.get("k", None) if passk_cfg is not None else None
+            assert passk_k is not None and passk_k > 1, f"algorithm.passk.k must be > 1 for {AdvantageEstimator.PASSK_ANALYTIC}."
+            assert config.env.rollout.n >= passk_k, (
+                f"env.rollout.n ({config.env.rollout.n}) must be >= algorithm.passk.k ({passk_k}) "
+                f"for {AdvantageEstimator.PASSK_ANALYTIC}."
+            )
 
         print("[validate_config] All configuration checks passed successfully!")
 
@@ -976,16 +1008,26 @@ class RayPPOTrainer:
 
         actor_path = os.path.join(global_step_folder, "actor")
         critic_path = os.path.join(global_step_folder, "critic")
+        resume_load_actor_checkpoint = self.config.trainer.get("resume_load_actor_checkpoint", True)
+        resume_load_critic_checkpoint = self.config.trainer.get("resume_load_critic_checkpoint", True)
+        resume_load_dataloader_state = self.config.trainer.get("resume_load_dataloader_state", True)
         # load actor
-        self.actor_rollout_wg.load_checkpoint(actor_path, del_local_after_load=self.config.trainer.del_local_ckpt_after_load)
+        if resume_load_actor_checkpoint:
+            self.actor_rollout_wg.load_checkpoint(actor_path, del_local_after_load=self.config.trainer.del_local_ckpt_after_load)
+        else:
+            print("Skipping actor checkpoint load; actor will stay initialized from actor_rollout_ref.model.path")
         # load critic
-        if self.use_critic:
+        if self.use_critic and resume_load_critic_checkpoint:
             self.critic_wg.load_checkpoint(critic_path, del_local_after_load=self.config.trainer.del_local_ckpt_after_load)
+        elif self.use_critic:
+            print("Skipping critic checkpoint load; critic will stay initialized from critic.model.path")
 
         # load dataloader,
         # TODO: from remote not implemented yet
         dataloader_local_path = os.path.join(global_step_folder, "data.pt")
-        if os.path.exists(dataloader_local_path):
+        if not resume_load_dataloader_state:
+            print("Skipping dataloader state load")
+        elif os.path.exists(dataloader_local_path):
             dataloader_state_dict = torch.load(dataloader_local_path, weights_only=False)
             self.train_dataloader.load_state_dict(dataloader_state_dict)
         else:
@@ -1217,6 +1259,8 @@ class RayPPOTrainer:
                         # compute advantages, executed on the driver process
 
                         norm_adv_by_std_in_grpo = self.config.algorithm.get("norm_adv_by_std_in_grpo", True)  # GRPO adv normalization factor
+                        passk_cfg = self.config.algorithm.get("passk", {})
+                        passk_k = passk_cfg.get("k", None) if passk_cfg is not None else None
 
                         batch = compute_advantage(
                             batch,
@@ -1225,6 +1269,7 @@ class RayPPOTrainer:
                             lam=self.config.algorithm.lam,
                             num_repeat=self.config.actor_rollout_ref.rollout.n,
                             norm_adv_by_std_in_grpo=norm_adv_by_std_in_grpo,
+                            passk_k=passk_k,
                             multi_turn=self.config.actor_rollout_ref.rollout.multi_turn.enable,
                             use_pf_ppo=self.config.algorithm.use_pf_ppo,
                             pf_ppo_reweight_method=self.config.algorithm.pf_ppo.reweight_method,

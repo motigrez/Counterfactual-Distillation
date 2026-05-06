@@ -247,6 +247,8 @@ algorithm:
   pf_ppo:
     reweight_method: pow  # ["pow", "max_min", "max_random"]
     weight_pow: 2.0
+  passk:
+    k: null
   gigpo:
     step_advantage_w: 1.0
     mode: "mean_norm" # "mean_norm" or "mean_std_norm"
@@ -272,6 +274,9 @@ trainer:
   # auto: find the last ckpt to resume. If can't find, start from scratch
   resume_mode: auto # or disable or resume_path if resume_from_path is set
   resume_from_path: null
+  resume_load_actor_checkpoint: true
+  resume_load_critic_checkpoint: true
+  resume_load_dataloader_state: true
   val_before_train: True
   val_only: False
   test_freq: -1
@@ -301,6 +306,22 @@ env:
     n: 1 # the group number of envs (for GRPO and GiGPO).
   alfworld:
     eval_dataset: eval_in_distribution
+  scienceworld:
+    source_path: null
+    dataset_path: null
+    jar_path: null
+    simplification_str: ""
+    train_split: train
+    val_split: test
+  debug:
+    enable: false
+    log_every_n_rollouts: 0
+    num_examples: 2
+  memory:
+    strategy: recent
+    observation_max_chars: 100
+    recency_power: 1.5
+    always_include_last: true
   search:
     log_requests: false
     search_url: "http://127.0.0.1:8000/retrieve" # also support multiple urls: ["http://127.0.0.1:8000/retrieve", "http://127.0.0.1:8001/retrieve"]

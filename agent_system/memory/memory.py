@@ -14,16 +14,71 @@
 # limitations under the License.
 
 from typing import List, Dict, Any, Tuple
+import numpy as np
 from .base import BaseMemory
+
+
+def _truncate_observation(obs: Any, max_chars: int | None) -> str:
+    obs_text = str(obs)
+    if max_chars is None or max_chars <= 0 or len(obs_text) <= max_chars:
+        return obs_text
+    return obs_text[:max_chars] + "..."
+
+
+def _select_history_indices(
+    rng: np.random.Generator,
+    total_steps: int,
+    history_length: int,
+    strategy: str,
+    recency_power: float,
+    always_include_last: bool,
+) -> List[int]:
+    if history_length <= 0 or total_steps <= 0:
+        return []
+
+    if strategy == "recent":
+        start_idx = max(0, total_steps - history_length)
+        return list(range(start_idx, total_steps))
+
+    if strategy != "long_tail":
+        raise ValueError(f"Unsupported memory strategy: {strategy}")
+
+    if total_steps <= history_length:
+        return list(range(total_steps))
+
+    candidate_indices = np.arange(total_steps)
+    selected_indices: List[int] = []
+    sample_size = history_length
+
+    if always_include_last:
+        selected_indices.append(total_steps - 1)
+        candidate_indices = candidate_indices[:-1]
+        sample_size -= 1
+
+    if sample_size <= 0 or len(candidate_indices) == 0:
+        return sorted(selected_indices)
+
+    ages = total_steps - candidate_indices
+    weights = 1.0 / np.power(ages.astype(np.float64), max(recency_power, 1e-6))
+    weights = weights / weights.sum()
+    sampled_indices = rng.choice(
+        candidate_indices,
+        size=min(sample_size, len(candidate_indices)),
+        replace=False,
+        p=weights,
+    )
+    selected_indices.extend(sampled_indices.tolist())
+    return sorted(selected_indices)
 
 class SimpleMemory(BaseMemory):
     """
     Memory manager: responsible for storing & fetching per‑environment history records.
     """
-    def __init__(self):
+    def __init__(self, seed: int | None = None):
         self._data = None
         self.keys = None
         self.batch_size = 0
+        self._rng = np.random.default_rng(seed)
 
     def __len__(self):
         return len(self._data)
@@ -60,6 +115,10 @@ class SimpleMemory(BaseMemory):
         history_length: int,
         obs_key: str = "text_obs",
         action_key: str = "action",
+        strategy: str = "recent",
+        observation_max_chars: int | None = None,
+        recency_power: float = 1.5,
+        always_include_last: bool = True,
     ) -> Tuple[List[str], List[int]]:
         """
         Fetch and format recent interaction history for each environment instance.
@@ -81,15 +140,22 @@ class SimpleMemory(BaseMemory):
         memory_contexts, valid_lengths = [], []
 
         for env_idx in range(self.batch_size):
-            recent = self._data[env_idx][-history_length:]
-            valid_len = len(recent)
-            start_idx = len(self._data[env_idx]) - valid_len
+            selected_indices = _select_history_indices(
+                rng=self._rng,
+                total_steps=len(self._data[env_idx]),
+                history_length=history_length,
+                strategy=strategy,
+                recency_power=recency_power,
+                always_include_last=always_include_last,
+            )
+            selected_records = [self._data[env_idx][step_idx] for step_idx in selected_indices]
+            valid_len = len(selected_records)
 
             lines = []
-            for j, rec in enumerate(recent):
-                step_num = start_idx + j + 1
+            for step_idx, rec in zip(selected_indices, selected_records):
+                step_num = step_idx + 1
                 act = rec[action_key]
-                obs = rec[obs_key]
+                obs = _truncate_observation(rec[obs_key], observation_max_chars)
                 lines.append(
                     f"[Observation {step_num}: '{obs}', Action {step_num}: '{act}']"
                 )
@@ -104,10 +170,11 @@ class SearchMemory(BaseMemory):
     """
     Memory manager for search tasks: responsible for storing & fetching
     """
-    def __init__(self):
+    def __init__(self, seed: int | None = None):
         self._data = None
         self.keys = None
         self.batch_size = 0
+        self._rng = np.random.default_rng(seed)
 
     def __len__(self):
         return len(self._data)
@@ -144,6 +211,10 @@ class SearchMemory(BaseMemory):
         history_length: int,
         obs_key: str,
         action_key: str,
+        strategy: str = "recent",
+        observation_max_chars: int | None = None,
+        recency_power: float = 1.5,
+        always_include_last: bool = True,
     ) -> Tuple[List[str], List[int]]:
         """
         Fetch and format recent interaction history for each environment instance.
@@ -165,15 +236,22 @@ class SearchMemory(BaseMemory):
         memory_contexts, valid_lengths = [], []
 
         for env_idx in range(self.batch_size):
-            recent = self._data[env_idx][-history_length:]
-            valid_len = len(recent)
-            start_idx = len(self._data[env_idx]) - valid_len
+            selected_indices = _select_history_indices(
+                rng=self._rng,
+                total_steps=len(self._data[env_idx]),
+                history_length=history_length,
+                strategy=strategy,
+                recency_power=recency_power,
+                always_include_last=always_include_last,
+            )
+            selected_records = [self._data[env_idx][step_idx] for step_idx in selected_indices]
+            valid_len = len(selected_records)
 
             lines = []
-            for j, rec in enumerate(recent):
-                step_num = start_idx + j + 1
+            for step_idx, rec in zip(selected_indices, selected_records):
+                step_num = step_idx + 1
                 act = rec[action_key]
-                obs = rec[obs_key]
+                obs = _truncate_observation(rec[obs_key], observation_max_chars)
                 lines.append(
                     f"Step {step_num}:{act} {obs}\n"
                 )
