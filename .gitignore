@@ -132,4 +132,5 @@ data/
 .tmp
 *ports
 
-our/
+test_results/
+training_data/
